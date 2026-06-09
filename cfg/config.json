@@ -1,0 +1,17 @@
+{
+  "tickers": {
+    "S&P 500": "^GSPC",
+    "Nasdaq": "^IXIC",
+    "Dow Jones": "^DJI"
+  },
+  "vix_ticker": "^VIX",
+  "years": 10,
+  "base_bet": 100,
+  "cap_bet": 200,
+  "trading_days": 252,
+  "filters": {
+    "magnitude_threshold": -0.005,
+    "sma_window": 200,
+    "vix_sma_window": 20
+  }
+}

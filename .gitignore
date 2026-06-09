@@ -1,0 +1,13 @@
+# Python virtual environment (platform-specific, rebuilt from requirements.txt)
+.venv/
+__pycache__/
+*.pyc
+
+# Transient daily report output
+reports/
+
+# Local-only Claude settings (machine-specific permissions)
+.claude/settings.local.json
+
+# OS noise
+.DS_Store
