@@ -492,6 +492,45 @@ def strat_composite_zscore(rets, states, vix, tlt_rets, gld_rets, hyg_rets, uup_
     return pd.Series(daily_pnl, index=rets.index)
 
 
+# Markov-sequence sizing (bets UP every day; sizes UP on high-P(Up) sequences)
+BOOST_SEQS_3D = {("Down", "Up", "Down"), ("Down", "Down", "Down")}  # D-U-D, D-D-D
+
+
+def _is_boost_day(states, t):
+    return t >= 3 and (states.iloc[t-3], states.iloc[t-2], states.iloc[t-1]) in BOOST_SEQS_3D
+
+
+def strat_size_up(rets, states, **kw):
+    """Bet UP every day. $200 when prior-3 sequence is D-U-D or D-D-D
+    (historical P(Up) ~ 59%), else $100. No VIX gate."""
+    daily_pnl = np.zeros(len(rets))
+    for t in range(len(rets)):
+        size = 2 * BASE_BET if _is_boost_day(states, t) else BASE_BET
+        daily_pnl[t] = _bet_up(states.iloc[t], size)
+    return pd.Series(daily_pnl, index=rets.index)
+
+
+def strat_combined(rets, states, vix, window=60, **kw):
+    """Bet UP every day. VIX has PRIORITY: if VIX 60-day z-score > +1 -> halve
+    to $50. Otherwise $200 on a D-U-D / D-D-D boost day, else $100.
+    (Only size up when VIX is below the halve criterion.)"""
+    vix_a = vix.reindex(rets.index).ffill()
+    rm = vix_a.rolling(window, min_periods=20).mean()
+    rs = vix_a.rolling(window, min_periods=20).std()
+    z = (vix_a - rm) / rs
+    daily_pnl = np.zeros(len(rets))
+    for t in range(len(rets)):
+        zt = z.iloc[t]
+        if pd.notna(zt) and zt > 1.0:
+            size = 0.5 * BASE_BET            # VIX halve (priority)
+        elif _is_boost_day(states, t):
+            size = 2 * BASE_BET              # size up only when VIX calm
+        else:
+            size = BASE_BET
+        daily_pnl[t] = _bet_up(states.iloc[t], size)
+    return pd.Series(daily_pnl, index=rets.index)
+
+
 # ============ Strategy registry ============
 
 STRATEGIES = [
@@ -554,6 +593,12 @@ STRATEGIES = [
         strat_sel_2d_vix_soft_train, {"threshold": 0.55}, ["vix", "m2d_train"]),
     ("SEL_3D_VIX_TR",   "Training 3-day selective + graduated VIX scaling",
         strat_sel_3d_vix_soft_train, {"threshold": 0.55}, ["vix", "m3d_train"]),
+
+    # Markov-sequence sizing (bet UP every day; size UP on high-P(Up) sequences)
+    ("SIZE_UP",         "Bet UP; $200 on prior-3 = D-U-D or D-D-D (P(Up)~59%), else $100",
+        strat_size_up,          {}, []),
+    ("COMBINED",        "VIX priority: $50 if VIX z>1; else $200 on D-U-D/D-D-D; else $100 (all UP)",
+        strat_combined,         {}, ["vix"]),
 ]
 
 
@@ -908,7 +953,7 @@ def append_oos_sheet(xlsx_path, markets, all_results, tags, start, end):
     _set_widths(ws, [18, 14, 14, 14, 12, 16, 16, 14, 3, 13, 14, 16, 16])
 
     _title_row(ws, 1, 1, full_col,
-               "BACKTEST   —   Sharpe Optimization  (max bet $100, no cap escalation)",
+               "BACKTEST   —   Strategy Comparison  (bet UP daily; sizing varies $50-$200)",
                FONT_TITLE, height=28)
     _title_row(ws, 2, 1, full_col,
                f"Train: {start.date()} -> {(TRAIN_END - pd.Timedelta(days=1)).date()}    |    "
@@ -952,6 +997,100 @@ def append_oos_sheet(xlsx_path, markets, all_results, tags, start, end):
 
 # ============ Main ============
 
+def _seq_rows(states):
+    """All 1-to-5-day Up/Down sequences -> (seq_str, n, p_up%, freq%), sorted by P(Up)."""
+    from collections import defaultdict
+    sym = np.where(states.values == "Up", "U", "D")
+    n = len(sym)
+    rows = []
+    for k in range(1, 6):
+        cnt = defaultdict(lambda: [0, 0])
+        for t in range(k, n):
+            cnt[tuple(sym[t - k:t])][0 if sym[t] == "U" else 1] += 1
+        for key, (u, d) in cnt.items():
+            tot = u + d
+            rows.append((" ".join(key), tot, u / tot * 100, tot / n * 100))
+    rows.sort(key=lambda r: -r[2])
+    return rows
+
+
+def append_sequence_sheet(xlsx_path, markets, thr=58.0, min_n=30):
+    """Write/refresh 'Sequence Probabilities' sheet from the latest data."""
+    wb = load_workbook(xlsx_path)
+    sn = "Sequence Probabilities"
+    if sn in wb.sheetnames:
+        del wb[sn]
+    ws = wb.create_sheet(sn)
+    ws.sheet_view.showGridLines = False
+
+    block_w, gap = 5, 1
+    nm = len(markets)
+    last_col = 1 + (nm - 1) * (block_w + gap) + (block_w - 1)
+    for i in range(nm):
+        c0 = 1 + i * (block_w + gap)
+        for j, wd in enumerate([14, 6, 9, 14, 8]):
+            ws.column_dimensions[get_column_letter(c0 + j)].width = wd
+        if i < nm - 1:
+            ws.column_dimensions[get_column_letter(c0 + block_w)].width = 3
+
+    _title_row(ws, 1, 1, last_col,
+               "EVENT-SEQUENCE PROBABILITIES  —  P(next day = Up | prior 1-5 day Up/Down sequence)",
+               FONT_TITLE, height=28)
+    gen = pd.Timestamp.today().strftime("%Y-%m-%d")
+    _title_row(ws, 2, 1, last_col,
+               f"Generated: {gen}  |  Sequence oldest->yesterday (U=Up, D=Down).  "
+               f"Green = P(Up) > {thr:.0f}% with n >= {min_n}.  Refreshed from latest data each backtest run.",
+               FONT_SUBTITLE, height=16)
+
+    for i, (name, data) in enumerate(markets.items()):
+        c0 = 1 + i * (block_w + gap)
+        end_c = c0 + block_w - 1
+        states = data["states"]
+        base = (states.values == "Up").mean() * 100
+        _title_row(ws, 4, c0, end_c, f"{name}   ({data['ticker']})",
+                   FONT_MARKET_HEADER, FILL_NAVY, 22)
+        bc = ws.cell(row=5, column=c0, value=f"Base P(Up) = {base:.2f}%")
+        bc.font = FONT_META
+        ws.merge_cells(start_row=5, start_column=c0, end_row=5, end_column=end_c)
+
+        for j, h in enumerate(["Sequence", "n", "P(Up)", "95% band", "Freq"]):
+            cell = ws.cell(row=6, column=c0 + j, value=h)
+            cell.font = FONT_COL_HEADER
+            cell.fill = FILL_LIGHTER_BLUE
+            cell.alignment = ALIGN_CENTER if j > 0 else ALIGN_LEFT
+            cell.border = BORDER_CELL
+
+        rows = _seq_rows(states)
+        r = 7
+        for k, (seq, n, p, freq) in enumerate(rows):
+            hot = p > thr and n >= min_n
+            band = FILL_BAND if (k % 2 == 1 and not hot) else None
+            fill = FILL_ROBUST if hot else band
+            lf = FONT_ROBUST if hot else FONT_LABEL
+            df = FONT_ROBUST if hot else FONT_DATA
+            half = 1.96 * (p / 100 * (1 - p / 100) / n) ** 0.5 * 100
+            cells = [
+                (c0, seq, None, ALIGN_LEFT, lf),
+                (c0 + 1, n, FMT_INT, ALIGN_RIGHT, df),
+                (c0 + 2, p / 100, FMT_PCT, ALIGN_RIGHT, df),
+                (c0 + 3, f"{p-half:.1f}-{p+half:.1f}%", None, ALIGN_RIGHT, df),
+                (c0 + 4, freq / 100, FMT_PCT, ALIGN_RIGHT, df),
+            ]
+            for col, val, fmt, align, font in cells:
+                cell = ws.cell(row=r, column=col, value=val)
+                cell.font = font
+                cell.alignment = align
+                cell.border = BORDER_CELL
+                if fmt:
+                    cell.number_format = fmt
+                if fill:
+                    cell.fill = fill
+            r += 1
+
+    ws.freeze_panes = "A7"
+    wb.save(xlsx_path)
+
+
 def main():
     print("Loading data...")
     markets, aux_close, aux_rets, start, end = get_all_data()
@@ -993,6 +1132,7 @@ def main():
 
     print(f"Writing to {XLSX_PATH}...")
     append_oos_sheet(XLSX_PATH, markets, all_results, tags, start, end)
+    append_sequence_sheet(XLSX_PATH, markets)
     print("Done.")
 
 
